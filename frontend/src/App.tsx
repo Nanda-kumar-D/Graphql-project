@@ -1,66 +1,129 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
+import { gql } from '@apollo/client'
+import { useMutation, useQuery } from '@apollo/client/react'
 import './App.css'
 
 type Task = {
-  id: number
+  id: string
   title: string
-  description: string
+  description: string | null
   status: 'Pending' | 'In Progress' | 'Completed'
 }
 
-function App() {
-  const [tasks, setTasks] = useState<Task[]>([
-    {
-      id: 1,
-      title: 'Configure AWS Infrastructure',
-      description: 'Set up VPC, subnets and security groups.',
-      status: 'Completed',
-    },
-    {
-      id: 2,
-      title: 'Deploy Lambda Functions',
-      description: 'Create serverless functions for GraphQL operations.',
-      status: 'In Progress',
-    },
-    {
-      id: 3,
-      title: 'Connect PostgreSQL Database',
-      description: 'Integrate the application with Amazon RDS.',
-      status: 'Pending',
-    },
-  ])
+const LIST_TASKS = gql`
+  query ListTasks {
+    listTasks {
+      id
+      title
+      description
+      status
+    }
+  }
+`
 
+const CREATE_TASK = gql`
+  mutation CreateTask($input: CreateTaskInput!) {
+    createTask(input: $input) {
+      id
+      title
+      description
+      status
+    }
+  }
+`
+
+const UPDATE_TASK = gql`
+  mutation UpdateTask($id: ID!, $input: UpdateTaskInput!) {
+    updateTask(id: $id, input: $input) {
+      id
+      title
+      description
+      status
+    }
+  }
+`
+
+const DELETE_TASK = gql`
+  mutation DeleteTask($id: ID!) {
+    deleteTask(id: $id) {
+      id
+    }
+  }
+`
+
+function App() {
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
+
+  const { data, loading, error } = useQuery<{ listTasks: Task[] }>(
+    LIST_TASKS
+  )
+
+  const [createTask, { loading: creating }] = useMutation(CREATE_TASK, {
+    refetchQueries: [{ query: LIST_TASKS }],
+    awaitRefetchQueries: true,
+  })
+
+  const [updateTask] = useMutation(UPDATE_TASK, {
+    refetchQueries: [{ query: LIST_TASKS }],
+    awaitRefetchQueries: true,
+  })
+
+  const [deleteTask] = useMutation(DELETE_TASK, {
+    refetchQueries: [{ query: LIST_TASKS }],
+    awaitRefetchQueries: true,
+  })
+
+  const tasks = data?.listTasks ?? []
 
   const completed = tasks.filter((task) => task.status === 'Completed').length
   const pending = tasks.filter((task) => task.status === 'Pending').length
   const inProgress = tasks.filter((task) => task.status === 'In Progress').length
 
-  const addTask = (event: React.FormEvent<HTMLFormElement>) => {
+  const addTask = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+
     if (!title.trim()) return
 
-    setTasks([
-      ...tasks,
-      {
-        id: Date.now(),
-        title: title.trim(),
-        description: description.trim(),
-        status: 'Pending',
-      },
-    ])
+    try {
+      await createTask({
+        variables: {
+          input: {
+            title: title.trim(),
+            description: description.trim() || null,
+            status: 'Pending',
+          },
+        },
+      })
 
-    setTitle('')
-    setDescription('')
+      setTitle('')
+      setDescription('')
+    } catch (err) {
+      console.error('Failed to create task:', err)
+    }
   }
 
-  const updateStatus = (id: number, status: Task['status']) => {
-    setTasks(tasks.map((task) => task.id === id ? { ...task, status } : task))
+  const updateStatus = async (id: string, status: Task['status']) => {
+    try {
+      await updateTask({
+        variables: {
+          id,
+          input: { status },
+        },
+      })
+    } catch (err) {
+      console.error('Failed to update task:', err)
+    }
   }
 
-  const deleteTask = (id: number) => {
-    setTasks(tasks.filter((task) => task.id !== id))
+  const removeTask = async (id: string) => {
+    try {
+      await deleteTask({
+        variables: { id },
+      })
+    } catch (err) {
+      console.error('Failed to delete task:', err)
+    }
   }
 
   return (
@@ -115,7 +178,13 @@ function App() {
               rows={4}
             />
 
-            <button type="submit" className="primary-button">+ Add Task</button>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={creating}
+            >
+              {creating ? 'Adding...' : '+ Add Task'}
+            </button>
           </form>
         </div>
 
@@ -125,8 +194,16 @@ function App() {
             <span>{tasks.length} tasks</span>
           </div>
 
-          {tasks.length === 0 ? (
-            <p className="empty-state">No tasks yet. Create your first task.</p>
+          {loading ? (
+            <p className="empty-state">Loading tasks...</p>
+          ) : error ? (
+            <p className="empty-state">
+              Unable to load tasks. Check the GraphQL backend.
+            </p>
+          ) : tasks.length === 0 ? (
+            <p className="empty-state">
+              No tasks yet. Create your first task.
+            </p>
           ) : (
             <div className="task-list">
               {tasks.map((task) => (
@@ -143,15 +220,18 @@ function App() {
                     <select
                       aria-label={`Update status for ${task.title}`}
                       value={task.status}
-                      onChange={(event) => updateStatus(task.id, event.target.value as Task['status'])}
+                      onChange={(event) =>
+                        updateStatus(task.id, event.target.value as Task['status'])
+                      }
                     >
                       <option>Pending</option>
                       <option>In Progress</option>
                       <option>Completed</option>
                     </select>
+
                     <button
                       className="delete-button"
-                      onClick={() => deleteTask(task.id)}
+                      onClick={() => removeTask(task.id)}
                       aria-label={`Delete ${task.title}`}
                     >
                       Delete
@@ -164,7 +244,9 @@ function App() {
         </div>
       </section>
 
-      <footer>Task Management System · React + TypeScript · AWS Serverless</footer>
+      <footer>
+        Task Management System · React + Apollo GraphQL · PostgreSQL
+      </footer>
     </main>
   )
 }
