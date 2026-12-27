@@ -1,0 +1,172 @@
+
+name: GraphQL AWS CI-CD
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: graphql-aws-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: graphql-backend
+  ECS_CLUSTER: graphql-cluster
+  ECS_SERVICE: graphql-backend-service
+  FRONTEND_BUCKET: graphql-frontend-856820204747-ap-south-1
+  CF_DISTRIBUTION_ID: EIJFGT1TPWT8P
+
+jobs:
+  oidc-check:
+    name: Verify GitHub OIDC Identity
+    if: ${{ vars.AWS_ROLE_ARN == '' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Get OIDC Subject
+        run: |
+          curl -fsS \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
+          | python3 -c 'import sys,json,base64; p=json.load(sys.stdin)["value"].split(".")[1]; print("OIDC subject:",json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4)))["sub"])'
+
+  deploy:
+    name: Build and Deploy to AWS
+    if: ${{ vars.AWS_ROLE_ARN != '' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Build React Frontend
+        working-directory: frontend
+        env:
+          VITE_GRAPHQL_URL: /graphql
+        run: |
+          npm ci
+          npm run build
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-south-1
+          allowed-account-ids: '856820204747'
+
+      - name: Build and Push Backend Image
+        id: image
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query Account --output text)
+
+          REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+
+          if ! aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$GITHUB_SHA" \
+            >/dev/null 2>&1; then
+
+            aws ecr get-login-password --region "$AWS_REGION" \
+              | docker login --username AWS \
+                --password-stdin "$REGISTRY"
+
+            docker build --platform linux/amd64 \
+              -t "$IMAGE" backend/graphql-service
+
+            docker push "$IMAGE"
+          fi
+
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Update ECS Task Definition
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          CURRENT=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          aws ecs describe-task-definition \
+            --task-definition "$CURRENT" \
+            --query taskDefinition \
+            --output json > current-task.json
+
+          jq --arg image "$IMAGE" \
+            '(.containerDefinitions[] |
+            select(.name=="graphql-backend") |
+            .image) = $image |
+            del(.taskDefinitionArn,
+            .revision,
+            .status,
+            .requiresAttributes,
+            .compatibilities,
+            .registeredAt,
+            .registeredBy,
+            .deregisteredAt)' \
+            current-task.json > next-task.json
+
+          NEXT=$(aws ecs register-task-definition \
+            --cli-input-json file://next-task.json \
+            --query taskDefinition.taskDefinitionArn \
+            --output text)
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --task-definition "$NEXT" \
+            --deployment-configuration \
+              'deploymentCircuitBreaker={enable=true,rollback=true},maximumPercent=200,minimumHealthyPercent=100' \
+            --query service.serviceName \
+            --output text
+
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE"
+
+          DEPLOYED=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          test "$DEPLOYED" = "$NEXT"
+
+      - name: Deploy Frontend to S3
+        run: |
+          aws s3 sync frontend/dist/ \
+            "s3://$FRONTEND_BUCKET/"
+
+      - name: Invalidate CloudFront Cache
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "$CF_DISTRIBUTION_ID" \
+            --paths '/*'
+
+      - name: Deployment Completed
+        run: |
+          echo "AWS deployment completed successfully"
+          echo "https://d1zztof7zqfzh4.cloudfront.net"
