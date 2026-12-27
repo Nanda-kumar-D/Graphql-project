@@ -29,6 +29,8 @@ COPY --from=builder /app/schema.graphql ./schema.graphql
 
 EXPOSE 4000
 
+COPY rds-ca-bundle.pem /app/rds-ca-bundle.pem
+ENV NODE_EXTRA_CA_CERTS=/app/rds-ca-bundle.pem
 USER node
 
 CMD ["node", "dist/index.js"]
