@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "build": "esbuild src/listTasks.ts src/getTask.ts src/createTask.ts src/updateTask.ts src/deleteTask.ts --bundle --platform=node --target=node22 --format=cjs --external:pg-native --outdir=dist"
   },
   "keywords": [],
   "author": "",
@@ -11,6 +12,7 @@
   "description": "",
   "dependencies": {
     "@aws-sdk/client-rds-data": "^3.1190.0",
+    "@aws-sdk/client-secrets-manager": "^3.1197.0",
     "pg": "^8.23.1"
   },
   "devDependencies": {

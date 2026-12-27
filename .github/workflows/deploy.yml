@@ -66,6 +66,17 @@ jobs:
           npm ci
           npm run build
 
+      - name: Build Lambda Deployment Package
+        working-directory: backend/lambdas
+        run: |
+          npm ci
+          npm run build
+
+          cp ../graphql-service/rds-ca-bundle.pem dist/
+
+          cd dist
+          zip -r "$RUNNER_TEMP/graphql-lambda.zip" .
+
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
@@ -154,6 +165,66 @@ jobs:
             --output text)
 
           test "$DEPLOYED" = "$NEXT"
+
+      - name: Deploy Lambda Functions
+        run: |
+          for HANDLER in listTasks getTask createTask updateTask deleteTask
+          do
+            aws lambda update-function-code \
+              --function-name "graphql-$HANDLER" \
+              --zip-file "fileb://$RUNNER_TEMP/graphql-lambda.zip" \
+              --query FunctionName \
+              --output text
+
+            aws lambda wait function-updated \
+              --function-name "graphql-$HANDLER"
+          done
+
+      - name: Deploy AppSync GraphQL Schema
+        env:
+          APPSYNC_API_ID: ${{ vars.APPSYNC_API_ID }}
+        run: |
+          aws appsync start-schema-creation \
+            --api-id "$APPSYNC_API_ID" \
+            --definition fileb://backend/graphql-service/schema.appsync.graphql
+
+          for i in {1..30}
+          do
+            STATUS=$(aws appsync get-schema-creation-status \
+              --api-id "$APPSYNC_API_ID" \
+              --query status \
+              --output text)
+
+            echo "Schema status: $STATUS"
+
+            case "$STATUS" in
+              SUCCESS|ACTIVE)
+                exit 0
+                ;;
+              FAILED)
+                exit 1
+                ;;
+            esac
+
+            sleep 5
+          done
+
+          exit 1
+
+      - name: Verify Lambda Database Connectivity
+        run: |
+          ERROR=$(aws lambda invoke \
+            --function-name graphql-listTasks \
+            --cli-binary-format raw-in-base64-out \
+            --payload '{}' \
+            "$RUNNER_TEMP/lambda-test.json" \
+            --query FunctionError \
+            --output text)
+
+          test "$ERROR" = "None"
+
+          jq -e 'type == "array"' \
+            "$RUNNER_TEMP/lambda-test.json"
 
       - name: Deploy Frontend to S3
         run: |
